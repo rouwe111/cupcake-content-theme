@@ -1,0 +1,125 @@
+name: Cupcake Content theme
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: Check STRATO connection or release/deploy the current main commit
+        type: choice
+        options: [check, deploy]
+        default: check
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cupcake-theme-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  validate:
+    name: Validate PHP ${{ matrix.php }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        php: ['8.0', '8.4']
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: shivammathur/setup-php@c91f2a269170e088f7ac26baf75b2ed61772ce8a # v2.41.0
+        with:
+          php-version: ${{ matrix.php }}
+          coverage: none
+      - name: PHP and JavaScript syntax
+        run: |
+          git ls-files -z '*.php' | xargs -0 -r -n1 php -l
+          git ls-files -z '*.js' | xargs -0 -r -n1 node --check
+      - name: Release and deployment script checks
+        run: |
+          bash -n scripts/publish-theme.sh
+          bash -n scripts/strato-connect.sh
+          sh -n scripts/strato-remote.sh
+          python3 scripts/test-package-theme.py
+          bash scripts/test-strato-remote.sh
+          python3 scripts/package-theme.py --output "$RUNNER_TEMP/cupcake-content-theme.zip"
+      - name: Preview installable theme
+        if: matrix.php == '8.4'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: cupcake-content-theme-preview
+          path: ${{ runner.temp }}/cupcake-content-theme.zip
+          retention-days: 7
+
+  release:
+    name: Publish versioned release
+    needs: validate
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.mode == 'deploy' && vars.WP_DEPLOY_ENABLED == 'true'))
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    outputs:
+      version: ${{ steps.publish.outputs.version }}
+      sha256: ${{ steps.publish.outputs.sha256 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Build and publish
+        id: publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash scripts/publish-theme.sh
+
+  check:
+    name: Verify STRATO connection (read-only)
+    needs: validate
+    if: github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' && inputs.mode == 'check'
+    runs-on: ubuntu-latest
+    environment: wordpress-production
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check existing installation
+        env:
+          WP_SSH_HOST: ${{ secrets.WP_SSH_HOST }}
+          WP_SSH_USER: ${{ secrets.WP_SSH_USER }}
+          WP_SSH_KNOWN_HOSTS: ${{ secrets.WP_SSH_KNOWN_HOSTS }}
+          WP_SSH_PRIVATE_KEY: ${{ secrets.WP_SSH_PRIVATE_KEY }}
+          WP_SSH_PASSWORD: ${{ secrets.WP_SSH_PASSWORD }}
+          WP_PATH: ${{ secrets.WP_PATH }}
+          WP_SITE_URL: ${{ vars.WP_SITE_URL }}
+        run: bash scripts/strato-connect.sh check
+
+  deploy:
+    name: Deploy reviewed theme to STRATO
+    needs: release
+    if: github.ref == 'refs/heads/main' && vars.WP_DEPLOY_ENABLED == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: wordpress-production
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install release with backup and health check
+        env:
+          WP_SSH_HOST: ${{ secrets.WP_SSH_HOST }}
+          WP_SSH_USER: ${{ secrets.WP_SSH_USER }}
+          WP_SSH_KNOWN_HOSTS: ${{ secrets.WP_SSH_KNOWN_HOSTS }}
+          WP_SSH_PRIVATE_KEY: ${{ secrets.WP_SSH_PRIVATE_KEY }}
+          WP_SSH_PASSWORD: ${{ secrets.WP_SSH_PASSWORD }}
+          WP_PATH: ${{ secrets.WP_PATH }}
+          WP_SITE_URL: ${{ vars.WP_SITE_URL }}
+          RELEASE_VERSION: ${{ needs.release.outputs.version }}
+          RELEASE_SHA256: ${{ needs.release.outputs.sha256 }}
+        run: |
+          test "$(git ls-remote origin refs/heads/main | cut -f1)" = "$GITHUB_SHA"
+          bash scripts/strato-connect.sh deploy "$RELEASE_VERSION" "$RELEASE_SHA256"
